@@ -1,0 +1,1100 @@
+--==================================================
+-- KIRA EXTREME FPS
+-- Delta Edition (Optimized)
+--==================================================
+
+if not game:IsLoaded() then
+	game.Loaded:Wait()
+end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Lighting = game:GetService("Lighting")
+local UIS = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+--==================================================
+-- SETTINGS (edit here)
+--==================================================
+
+local CONFIG = {
+	effects = { blox = 0.1, other = 0.05 }, -- effect visibility per mode
+	fpsCap = 240,
+	frameBudget = 0.004 -- max processing time per frame (seconds)
+}
+
+--==================================================
+-- DELTA / EXECUTOR INFO
+--==================================================
+
+local env = (getgenv and getgenv()) or _G
+if env.KiraFPSStop then pcall(env.KiraFPSStop) end
+
+local executorName = "Unknown"
+local executorVersion = ""
+pcall(function()
+	if identifyexecutor then
+		local name, version = identifyexecutor()
+		executorName = tostring(name or "Unknown")
+		executorVersion = tostring(version or "")
+	end
+end)
+
+local isDelta = string.find(string.lower(executorName), "delta", 1, true) ~= nil
+
+--==================================================
+-- STATE
+--==================================================
+
+local state = {
+	mode = nil,
+	running = true,
+	generation = 0,
+	records = {}, -- strong table: a weak one can drop originals while the object still exists
+	connections = {},
+	originalQuality = nil,
+	originalCap = 60,
+	rendering = nil
+}
+
+pcall(function()
+	state.rendering = settings().Rendering
+	state.originalQuality = state.rendering.QualityLevel
+end)
+
+pcall(function()
+	state.originalCap = getfpscap() or 60
+end)
+
+local function connect(signal, callback)
+	local connection = signal:Connect(callback)
+	table.insert(state.connections, connection)
+	return connection
+end
+
+local function disconnectAll()
+	for _, connection in ipairs(state.connections) do
+		if connection.Connected then
+			connection:Disconnect()
+		end
+	end
+	table.clear(state.connections)
+end
+
+-- values are always computed from the original, so they never compound
+local function saveAndChange(object, property, value)
+	if not object then return end
+
+	local objectRecords = state.records[object]
+	if not objectRecords then
+		objectRecords = {}
+		state.records[object] = objectRecords
+	end
+
+	if objectRecords[property] == nil then
+		local ok, original = pcall(function()
+			return object[property]
+		end)
+		if not ok then return end
+		objectRecords[property] = original
+	end
+
+	local original = objectRecords[property]
+	pcall(function()
+		object[property] = type(value) == "function" and value(original) or value
+	end)
+end
+
+local function restoreObject(object)
+	local properties = state.records[object]
+	if not properties then return end
+
+	for property, value in pairs(properties) do
+		pcall(function()
+			object[property] = value
+		end)
+	end
+	state.records[object] = nil
+end
+
+-- with generation: restores in batches (no freeze). Without it: restores instantly
+local function restoreAll(generation)
+	local objects = {}
+	for object in pairs(state.records) do
+		table.insert(objects, object)
+	end
+
+	local start = os.clock()
+	for _, object in ipairs(objects) do
+		restoreObject(object)
+
+		if generation and os.clock() - start > CONFIG.frameBudget then
+			task.wait()
+			if generation ~= state.generation then return end
+			start = os.clock()
+		end
+	end
+end
+
+--==================================================
+-- CHARACTER DETECTION (players + NPCs)
+--==================================================
+
+local function isCharacter(object)
+	local node = object.Parent
+	while node and node ~= Workspace do
+		if node:IsA("Model") and node:FindFirstChildOfClass("Humanoid") then
+			return true
+		end
+		node = node.Parent
+	end
+	return false
+end
+
+local function ancestorIs(object, className)
+	local node = object.Parent
+	while node and node ~= Workspace do
+		if node:IsA(className) then
+			return true
+		end
+		node = node.Parent
+	end
+	return false
+end
+
+-- matches whole words: "Restaurant" is not "aura", "White" is not "hit"
+local function nameHas(object, words)
+	local text = object.Name
+	local parent = object.Parent
+
+	-- skip the character model's name (player name)
+	if parent and not parent:FindFirstChildOfClass("Humanoid") then
+		text = text .. " " .. parent.Name
+	end
+
+	-- "SlashEffect" becomes "slash effect"
+	text = text:gsub("(%l)(%u)", "%1 %2"):gsub("(%u)(%u%l)", "%1 %2"):lower()
+
+	for token in text:gmatch("%a+") do
+		for _, word in ipairs(words) do
+			if token == word or token == word .. "s" then
+				return true
+			end
+			-- these match even when joined to another word
+			if (word == "effect" or word == "vfx") and token:find(word, 1, true) then
+				return true
+			end
+		end
+	end
+
+	return false
+end
+
+local function scaleSequence(sequence, factor)
+	local points = {}
+	for _, k in ipairs(sequence.Keypoints) do
+		table.insert(points, NumberSequenceKeypoint.new(
+			k.Time, k.Value * factor, k.Envelope * factor))
+	end
+	return NumberSequence.new(points)
+end
+
+local function fadeSequence(sequence, visibility)
+	local points = {}
+	for _, k in ipairs(sequence.Keypoints) do
+		table.insert(points, NumberSequenceKeypoint.new(
+			k.Time, 1 - (1 - k.Value) * visibility, k.Envelope * visibility))
+	end
+	return NumberSequence.new(points)
+end
+
+--==================================================
+-- PERFORMANCE SETTINGS
+--==================================================
+
+local function applyObject(object, selectedMode, isNew)
+	if not state.running or not selectedMode then return end
+	if not object then return end
+
+	local factor = CONFIG.effects[selectedMode]
+	local character = isCharacter(object)
+
+	-- remove clothes and face, keep the body
+	if character then
+		if object:IsA("Shirt") then
+			saveAndChange(object, "ShirtTemplate", "")
+			return
+		elseif object:IsA("Pants") then
+			saveAndChange(object, "PantsTemplate", "")
+			return
+		elseif object:IsA("ShirtGraphic") then
+			saveAndChange(object, "Graphic", "")
+			return
+		elseif object:IsA("Decal") or object:IsA("Texture") then
+			saveAndChange(object, "Transparency", 1)
+			return
+		elseif object:IsA("SpecialMesh") then
+			saveAndChange(object, "TextureId", "")
+			return
+		end
+	end
+
+	-- Lighting effects
+	if object:IsA("PostEffect") then
+		saveAndChange(object, "Enabled", false)
+		return
+	end
+
+	if object:IsA("Atmosphere") then
+		saveAndChange(object, "Density", 0)
+		saveAndChange(object, "Haze", 0)
+		saveAndChange(object, "Glare", 0)
+		return
+	end
+
+	if object:IsA("Clouds") then
+		saveAndChange(object, "Density", 0)
+		saveAndChange(object, "Cover", 0)
+		return
+	end
+
+	if object:IsA("Sky") then
+		saveAndChange(object, "CelestialBodiesShown", false)
+		saveAndChange(object, "SkyboxBk", "")
+		saveAndChange(object, "SkyboxDn", "")
+		saveAndChange(object, "SkyboxFt", "")
+		saveAndChange(object, "SkyboxLf", "")
+		saveAndChange(object, "SkyboxRt", "")
+		saveAndChange(object, "SkyboxUp", "")
+		return
+	end
+
+	if object:IsA("Highlight") then
+		saveAndChange(object, "Enabled", false)
+		return
+	end
+
+	-- Particles & Effects
+	if object:IsA("ParticleEmitter") then
+		if nameHas(object, {"dust"}) then
+			saveAndChange(object, "Enabled", false)
+			saveAndChange(object, "Rate", 0)
+			pcall(function() object:Clear() end)
+			if isNew then
+				task.spawn(function()
+					for _ = 1, 3 do
+						task.wait(0.08)
+						pcall(function() object:Clear() end)
+					end
+				end)
+			end
+		else
+			saveAndChange(object, "Rate", function(v) return v * factor end)
+			saveAndChange(object, "Lifetime", function(v)
+				return NumberRange.new(v.Min * 0.3, v.Max * 0.3)
+			end)
+			saveAndChange(object, "Size", function(v)
+				return scaleSequence(v, 0.45)
+			end)
+			saveAndChange(object, "Transparency", function(v)
+				return fadeSequence(v, factor)
+			end)
+		end
+		return
+	end
+
+	if object:IsA("Trail") then
+		saveAndChange(object, "Lifetime", function(v) return v * 0.3 end)
+		saveAndChange(object, "Transparency", function(v)
+			return fadeSequence(v, factor)
+		end)
+		return
+	end
+
+	if object:IsA("Beam") then
+		saveAndChange(object, "Segments", function(v) return math.min(v, 2) end)
+		saveAndChange(object, "Width0", function(v) return v * 0.3 end)
+		saveAndChange(object, "Width1", function(v) return v * 0.3 end)
+		saveAndChange(object, "Transparency", function(v)
+			return fadeSequence(v, factor)
+		end)
+		return
+	end
+
+	if object:IsA("Smoke") then
+		saveAndChange(object, "Opacity", function(v) return v * factor end)
+		saveAndChange(object, "Size", function(v) return v * 0.4 end)
+		return
+	end
+
+	if object:IsA("Fire") then
+		saveAndChange(object, "Size", function(v) return v * 0.3 end)
+		saveAndChange(object, "Heat", function(v) return v * 0.3 end)
+		return
+	end
+
+	-- Lights
+	if object:IsA("Light") then
+		saveAndChange(object, "Shadows", false)
+		saveAndChange(object, "Brightness", function(v) return v * 0.1 end)
+		return
+	end
+
+	-- Terrain
+	if object:IsA("Terrain") then
+		saveAndChange(object, "WaterWaveSize", 0)
+		saveAndChange(object, "WaterWaveSpeed", 0)
+		saveAndChange(object, "WaterReflectance", 0)
+		saveAndChange(object, "WaterTransparency", 0.8)
+		saveAndChange(object, "CastShadow", false)
+		saveAndChange(object, "Decoration", false)
+		return
+	end
+
+	-- character parts
+	if character and object:IsA("BasePart") then
+		saveAndChange(object, "CastShadow", false)
+		saveAndChange(object, "Reflectance", 0)
+
+		if object:IsA("MeshPart") then
+			saveAndChange(object, "TextureID", "")
+		end
+
+		-- hide hair and accessories
+		if ancestorIs(object, "Accessory") then
+			saveAndChange(object, "Transparency", 1)
+			return
+		end
+
+		-- combo and effect parts
+		if object.Material == Enum.Material.Neon
+			or object.Material == Enum.Material.ForceField
+			or nameHas(object, {"effect", "aura", "slash", "hit", "combo", "vfx"}) then
+			saveAndChange(object, "Transparency", function(v)
+				return math.max(v, 1 - factor)
+			end)
+		end
+		return
+	end
+
+	if character then return end
+
+	-- map
+	if object:IsA("MeshPart") then
+		saveAndChange(object, "TextureID", "")
+	end
+
+	if object:IsA("SpecialMesh") then
+		saveAndChange(object, "TextureId", "")
+		return
+	end
+
+	if object:IsA("Decal") or object:IsA("Texture") then
+		saveAndChange(object, "Transparency", 1)
+		return
+	end
+
+	if object:IsA("BasePart") then
+		saveAndChange(object, "CastShadow", false)
+		saveAndChange(object, "Reflectance", 0)
+
+		if object.Material == Enum.Material.ForceField then
+			saveAndChange(object, "Transparency", function(v)
+				return math.max(v, 0.9)
+			end)
+		elseif object.Anchored then
+			-- unanchored parts (like boats): changing material changes their weight
+			saveAndChange(object, "Material", Enum.Material.SmoothPlastic)
+		end
+
+		if nameHas(object, {"dust", "smoke", "particle", "effect", "aura", "vfx"}) then
+			saveAndChange(object, "Transparency", function(v)
+				return math.max(v, 0.95)
+			end)
+		end
+	end
+end
+
+local function applyLighting(selectedMode)
+	if not selectedMode then return end
+
+	saveAndChange(Lighting, "GlobalShadows", false)
+	saveAndChange(Lighting, "EnvironmentDiffuseScale", 0)
+	saveAndChange(Lighting, "EnvironmentSpecularScale", 0)
+	saveAndChange(Lighting, "Brightness", function(v) return math.min(v, 1) end)
+
+	for _, object in ipairs(Lighting:GetDescendants()) do
+		if not state.running or state.mode ~= selectedMode then
+			return
+		end
+		applyObject(object, selectedMode)
+	end
+end
+
+local function applyAll(selectedMode, myGeneration)
+	if not selectedMode then return end
+
+	applyLighting(selectedMode)
+	applyObject(Workspace.Terrain, selectedMode)
+
+	local start = os.clock()
+	for _, object in ipairs(Workspace:GetDescendants()) do
+		if not state.running or myGeneration ~= state.generation or state.mode ~= selectedMode then
+			return
+		end
+
+		applyObject(object, selectedMode)
+
+		if os.clock() - start > CONFIG.frameBudget then
+			task.wait()
+			start = os.clock()
+		end
+	end
+end
+
+--==================================================
+-- MODE CONTROL
+--==================================================
+
+local function applyGlobals()
+	if state.rendering then
+		pcall(function()
+			state.rendering.QualityLevel = state.mode
+				and Enum.QualityLevel.Level01
+				or state.originalQuality
+		end)
+	end
+
+	pcall(function()
+		if setfpscap then
+			setfpscap(state.mode and CONFIG.fpsCap or state.originalCap)
+		end
+	end)
+end
+
+local function setMode(newMode)
+	if not state.running then return end
+
+	state.generation += 1
+	local currentGeneration = state.generation
+
+	if state.mode == newMode then
+		state.mode = nil
+		task.spawn(restoreAll, currentGeneration)
+	else
+		-- switching modes needs no restore: every value comes from the original
+		state.mode = newMode
+		task.spawn(applyAll, newMode, currentGeneration)
+	end
+
+	applyGlobals()
+end
+
+--==================================================
+-- GUI
+--==================================================
+
+local guiParent = playerGui
+pcall(function()
+	if gethui then guiParent = gethui() end
+end)
+
+local oldGui = guiParent:FindFirstChild("KiraFPS")
+if oldGui then
+	oldGui:Destroy()
+end
+
+local BLACK = Color3.fromRGB(10, 5, 8)
+local DARKRED = Color3.fromRGB(70, 8, 14)
+local RED = Color3.fromRGB(220, 25, 35)
+local WHITE = Color3.new(1, 1, 1)
+local DIM = Color3.fromRGB(255, 190, 195)
+
+local function create(class, parent, properties)
+	local object = Instance.new(class)
+	for key, value in pairs(properties) do
+		object[key] = value
+	end
+	object.Parent = parent
+	return object
+end
+
+local function corner(object, size)
+	create("UICorner", object, {
+		CornerRadius = UDim.new(0, size)
+	})
+end
+
+local function stroke(object)
+	create("UIStroke", object, {
+		Color = RED,
+		Thickness = 1
+	})
+end
+
+local gui = create("ScreenGui", guiParent, {
+	Name = "KiraFPS",
+	ResetOnSpawn = false,
+	DisplayOrder = 999,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+})
+
+local main = create("Frame", gui, {
+	Size = UDim2.fromOffset(500, 320),
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.fromScale(0.5, 0.5),
+	BackgroundColor3 = DARKRED,
+	BorderSizePixel = 0,
+	Active = true,
+	ClipsDescendants = true
+})
+
+-- auto-shrink the window on phone screens
+local viewport = Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize
+	or Vector2.new(1280, 720)
+
+create("UIScale", main, {
+	Scale = math.clamp(math.min((viewport.X - 20) / 500, (viewport.Y - 80) / 320), 0.5, 1)
+})
+
+corner(main, 12)
+create("UIStroke", main, {
+	Color = RED,
+	Thickness = 2
+})
+
+-- Kira image (loads in the background so the UI opens right away)
+local kiraId = "rbxassetid://6239948071"
+
+local kiraBackground = create("ImageLabel", main, {
+	Size = UDim2.fromScale(1, 1),
+	BackgroundTransparency = 1,
+	Image = kiraId,
+	ScaleType = Enum.ScaleType.Crop,
+	ImageTransparency = 0.25,
+	ZIndex = 1
+})
+
+task.spawn(function()
+	pcall(function()
+		local objects = game:GetObjects(kiraId)
+		if objects[1] and objects[1]:IsA("Decal") then
+			kiraBackground.Image = objects[1].Texture
+		end
+	end)
+end)
+
+create("Frame", main, {
+	Size = UDim2.fromScale(1, 1),
+	BackgroundColor3 = Color3.fromRGB(90, 0, 10),
+	BackgroundTransparency = 0.3,
+	BorderSizePixel = 0,
+	ZIndex = 2
+})
+
+local topBar = create("TextButton", main, {
+	Size = UDim2.new(1, 0, 0, 44),
+	BackgroundColor3 = BLACK,
+	BackgroundTransparency = 0.2,
+	AutoButtonColor = false,
+	Text = "",
+	ZIndex = 5
+})
+
+create("TextLabel", topBar, {
+	Size = UDim2.fromOffset(100, 44),
+	Position = UDim2.fromOffset(14, 0),
+	BackgroundTransparency = 1,
+	Font = Enum.Font.GothamBlack,
+	TextSize = 21,
+	TextColor3 = WHITE,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	Text = "KIRA",
+	ZIndex = 6
+})
+
+create("TextLabel", topBar, {
+	Size = UDim2.fromOffset(260, 44),
+	Position = UDim2.fromOffset(82, 2),
+	BackgroundTransparency = 1,
+	Font = Enum.Font.GothamBold,
+	TextSize = 11,
+	TextColor3 = RED,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	Text = "DEATH NOTE  •  EXTREME FPS",
+	ZIndex = 6
+})
+
+local close = create("TextButton", topBar, {
+	Size = UDim2.fromOffset(32, 28),
+	Position = UDim2.new(1, -40, 0, 8),
+	BackgroundColor3 = RED,
+	Font = Enum.Font.GothamBlack,
+	TextSize = 14,
+	TextColor3 = WHITE,
+	Text = "X",
+	ZIndex = 7
+})
+corner(close, 7)
+
+local sidebar = create("Frame", main, {
+	Size = UDim2.fromOffset(118, 276),
+	Position = UDim2.fromOffset(0, 44),
+	BackgroundColor3 = BLACK,
+	BackgroundTransparency = 0.4,
+	BorderSizePixel = 0,
+	ZIndex = 4
+})
+
+local executorText = executorName .. (executorVersion ~= "" and (" " .. executorVersion) or "") ..
+	"\nDelta: " .. (isDelta and "YES" or "NO")
+
+local infoLabel = create("TextLabel", sidebar, {
+	Size = UDim2.fromOffset(102, 170),
+	Position = UDim2.fromOffset(8, 16),
+	BackgroundTransparency = 1,
+	Font = Enum.Font.GothamBold,
+	TextSize = 12,
+	TextColor3 = DIM,
+	TextWrapped = true,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextYAlignment = Enum.TextYAlignment.Top,
+	Text = "",
+	ZIndex = 6
+})
+
+create("TextLabel", main, {
+	Size = UDim2.fromOffset(340, 26),
+	Position = UDim2.fromOffset(140, 58),
+	BackgroundTransparency = 1,
+	Font = Enum.Font.GothamBlack,
+	TextSize = 17,
+	TextColor3 = WHITE,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	Text = "|  Extreme FPS",
+	ZIndex = 6
+})
+
+local subtitle = create("TextLabel", main, {
+	Size = UDim2.fromOffset(340, 20),
+	Position = UDim2.fromOffset(140, 84),
+	BackgroundTransparency = 1,
+	Font = Enum.Font.Gotham,
+	TextSize = 11,
+	TextColor3 = DIM,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	Text = "",
+	ZIndex = 6
+})
+
+local switches = {}
+
+local function makeRow(text, y, modeName)
+	local row = create("TextButton", main, {
+		Size = UDim2.fromOffset(340, 54),
+		Position = UDim2.fromOffset(140, y),
+		BackgroundColor3 = BLACK,
+		BackgroundTransparency = 0.35,
+		Text = "",
+		ZIndex = 6
+	})
+
+	corner(row, 10)
+	stroke(row)
+
+	create("TextLabel", row, {
+		Size = UDim2.fromOffset(240, 54),
+		Position = UDim2.fromOffset(16, 0),
+		BackgroundTransparency = 1,
+		Font = Enum.Font.GothamBold,
+		TextSize = 15,
+		TextColor3 = WHITE,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Text = text,
+		ZIndex = 7
+	})
+
+	local pill = create("Frame", row, {
+		Size = UDim2.fromOffset(46, 24),
+		Position = UDim2.new(1, -62, 0.5, -12),
+		BackgroundColor3 = Color3.fromRGB(80, 60, 65),
+		BorderSizePixel = 0,
+		ZIndex = 7
+	})
+	corner(pill, 12)
+
+	local knob = create("Frame", pill, {
+		Size = UDim2.fromOffset(20, 20),
+		Position = UDim2.fromOffset(2, 2),
+		BackgroundColor3 = WHITE,
+		BorderSizePixel = 0,
+		ZIndex = 8
+	})
+	corner(knob, 10)
+
+	switches[modeName] = {
+		pill = pill,
+		knob = knob
+	}
+
+	return row
+end
+
+local bloxRow = makeRow("Blox Fruits Mode", 112, "blox")
+local otherRow = makeRow("Other Maps Mode", 178, "other")
+
+local islandLabel = create("TextLabel", main, {
+	Size = UDim2.fromOffset(340, 42),
+	Position = UDim2.fromOffset(140, 246),
+	BackgroundColor3 = BLACK,
+	BackgroundTransparency = 0.25,
+	Font = Enum.Font.GothamBold,
+	TextSize = 14,
+	TextColor3 = WHITE,
+	Text = "Best Island: ...",
+	ZIndex = 6
+})
+corner(islandLabel, 10)
+stroke(islandLabel)
+
+local function updateSwitches()
+	for name, switch in pairs(switches) do
+		local enabled = state.mode == name
+		switch.pill.BackgroundColor3 = enabled and RED or Color3.fromRGB(80, 60, 65)
+		switch.knob.Position = UDim2.fromOffset(enabled and 24 or 2, 2)
+	end
+
+	local percent = math.floor(CONFIG.effects[state.mode or "blox"] * 100 + 0.5) .. "%"
+	infoLabel.Text = "FPS Boost\n\nEffects: " .. percent ..
+		"\nShadows: OFF\nClothes: OFF\nHair: OFF\nBody: Safe\n\n" .. executorText
+	subtitle.Text = "Effects and combos stay visible at only " .. percent .. "."
+end
+
+connect(bloxRow.Activated, function()
+	setMode("blox")
+	updateSwitches()
+end)
+
+connect(otherRow.Activated, function()
+	setMode("other")
+	updateSwitches()
+end)
+
+--==================================================
+-- FPS COUNTER
+--==================================================
+
+local fpsScale = 1
+
+local fpsBox = create("Frame", gui, {
+	Size = UDim2.fromOffset(150, 44),
+	AnchorPoint = Vector2.new(1, 0),
+	Position = UDim2.new(1, -16, 0, 80),
+	BackgroundColor3 = BLACK,
+	BackgroundTransparency = 0.2,
+	BorderSizePixel = 0,
+	Active = true,
+	ZIndex = 20
+})
+corner(fpsBox, 10)
+stroke(fpsBox)
+
+local fpsUiScale = create("UIScale", fpsBox, {})
+
+local fpsLabel = create("TextLabel", fpsBox, {
+	Size = UDim2.new(1, -56, 1, 0),
+	Position = UDim2.fromOffset(8, 0),
+	BackgroundTransparency = 1,
+	Font = Enum.Font.GothamBlack,
+	TextSize = 16,
+	TextColor3 = WHITE,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	Text = "FPS: --",
+	ZIndex = 21
+})
+
+local minusButton = create("TextButton", fpsBox, {
+	Size = UDim2.fromOffset(22, 22),
+	Position = UDim2.new(1, -50, 0.5, -11),
+	BackgroundColor3 = DARKRED,
+	Font = Enum.Font.GothamBlack,
+	TextSize = 14,
+	TextColor3 = WHITE,
+	Text = "-",
+	ZIndex = 22
+})
+corner(minusButton, 6)
+
+local plusButton = create("TextButton", fpsBox, {
+	Size = UDim2.fromOffset(22, 22),
+	Position = UDim2.new(1, -26, 0.5, -11),
+	BackgroundColor3 = RED,
+	Font = Enum.Font.GothamBlack,
+	TextSize = 14,
+	TextColor3 = WHITE,
+	Text = "+",
+	ZIndex = 22
+})
+corner(plusButton, 6)
+
+connect(minusButton.Activated, function()
+	fpsScale = math.max(0.7, fpsScale - 0.15)
+	fpsUiScale.Scale = fpsScale
+end)
+
+connect(plusButton.Activated, function()
+	fpsScale = math.min(1.8, fpsScale + 0.15)
+	fpsUiScale.Scale = fpsScale
+end)
+
+local frames = 0
+local last = os.clock()
+
+connect(RunService.RenderStepped, function()
+	frames += 1
+	local now = os.clock()
+	local elapsed = now - last
+	if elapsed >= 0.5 then
+		fpsLabel.Text = "FPS: " .. math.floor(frames / elapsed + 0.5)
+		frames = 0
+		last = now
+	end
+end)
+
+--==================================================
+-- ISLAND LEVEL
+--==================================================
+
+local islands = {
+	{1, "Starter Island"},
+	{10, "Jungle"},
+	{30, "Pirate Village"},
+	{60, "Desert"},
+	{90, "Frozen Village"},
+	{120, "Marine Fortress"},
+	{150, "Skylands"},
+	{190, "Prison"},
+	{250, "Colosseum"},
+	{300, "Magma Village"},
+	{375, "Underwater City"},
+	{450, "Upper Skylands"},
+	{625, "Fountain City"},
+	{700, "Kingdom of Rose"},
+	{875, "Green Zone"},
+	{950, "Graveyard"},
+	{1000, "Snow Mountain"},
+	{1100, "Hot and Cold"},
+	{1250, "Cursed Ship"},
+	{1350, "Ice Castle"},
+	{1425, "Forgotten Island"},
+	{1500, "Port Town"},
+	{1575, "Hydra Island"},
+	{1700, "Great Tree"},
+	{1775, "Floating Turtle"},
+	{1975, "Haunted Castle"},
+	{2075, "Sea of Treats"},
+	{2450, "Tiki Outpost"},
+	{2600, "Submerged Island"}
+}
+
+local function getLevel()
+	local data = player:FindFirstChild("Data")
+	local stats = player:FindFirstChild("leaderstats")
+
+	local level = (data and data:FindFirstChild("Level"))
+		or (stats and stats:FindFirstChild("Level"))
+
+	if level and level:IsA("ValueBase") then
+		return tonumber(level.Value)
+	end
+
+	return nil
+end
+
+task.spawn(function()
+	while state.running and gui.Parent do
+		local level = getLevel()
+		if level then
+			local name = islands[1][2]
+			for _, island in ipairs(islands) do
+				if level >= island[1] then
+					name = island[2]
+				end
+			end
+			islandLabel.Text = "Best Island: " .. name .. "  •  Lv. " .. level
+		else
+			islandLabel.Text = "Best Island: Level not found"
+		end
+		task.wait(2)
+	end
+end)
+
+--==================================================
+-- MINI DEATH NOTE
+--==================================================
+
+local mini = create("TextButton", gui, {
+	Size = UDim2.fromOffset(58, 78),
+	Position = UDim2.new(0, 20, 0.5, -39),
+	BackgroundColor3 = Color3.fromRGB(8, 8, 10),
+	Font = Enum.Font.GothamBlack,
+	TextSize = 10,
+	TextColor3 = WHITE,
+	Text = "DEATH\nNOTE",
+	Visible = false,
+	ZIndex = 20
+})
+corner(mini, 5)
+stroke(mini)
+
+connect(close.Activated, function()
+	main.Visible = false
+	mini.Visible = true
+end)
+
+--==================================================
+-- DRAGGING
+--==================================================
+
+local function makeDraggable(frame, handle, onClick)
+	local active -- the finger or button that is dragging
+	local dragStart
+	local startPosition
+	local moved = false
+
+	-- keeps the movement finger from dragging the window
+	local function isActive(input, mouseType)
+		if not active then return false end
+		if input == active then return true end
+		return active.UserInputType == Enum.UserInputType.MouseButton1
+			and input.UserInputType == mouseType
+	end
+
+	connect(handle.InputBegan, function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			active = input
+			moved = false
+			dragStart = input.Position
+			startPosition = frame.Position
+		end
+	end)
+
+	connect(UIS.InputChanged, function(input)
+		if not isActive(input, Enum.UserInputType.MouseMovement) then return end
+
+		local delta = input.Position - dragStart
+		if delta.Magnitude > 5 then
+			moved = true
+		end
+		frame.Position = UDim2.new(
+			startPosition.X.Scale,
+			startPosition.X.Offset + delta.X,
+			startPosition.Y.Scale,
+			startPosition.Y.Offset + delta.Y
+		)
+	end)
+
+	connect(UIS.InputEnded, function(input)
+		if not isActive(input, Enum.UserInputType.MouseButton1) then return end
+
+		active = nil
+		if onClick and not moved then
+			onClick()
+		end
+	end)
+end
+
+makeDraggable(main, topBar)
+makeDraggable(fpsBox, fpsLabel)
+makeDraggable(mini, mini, function()
+	mini.Visible = false
+	main.Visible = true
+end)
+
+--==================================================
+-- NEW OBJECTS
+--==================================================
+
+local function onAdded(object)
+	local selectedMode = state.mode
+	if not state.running or not selectedMode then return end
+
+	task.defer(function()
+		if state.running and state.mode == selectedMode then
+			applyObject(object, selectedMode, true)
+		end
+	end)
+end
+
+connect(Workspace.DescendantAdded, onAdded)
+connect(Lighting.DescendantAdded, onAdded)
+
+-- light re-apply on characters, for clothes and effects that come back
+task.spawn(function()
+	local ticks = 0
+	while state.running do
+		task.wait(3)
+		if not state.running then break end
+		ticks += 1
+
+		-- every 15 seconds: drop objects removed from the game (saves memory)
+		if ticks % 5 == 0 then
+			for object in pairs(state.records) do
+				if not object:IsDescendantOf(game) then
+					restoreObject(object)
+				end
+			end
+		end
+
+		local selectedMode = state.mode
+		if selectedMode then
+			applyLighting(selectedMode)
+
+			for _, plr in ipairs(Players:GetPlayers()) do
+				if plr.Character then
+					for _, object in ipairs(plr.Character:GetDescendants()) do
+						applyObject(object, selectedMode)
+					end
+				end
+			end
+		end
+	end
+end)
+
+--==================================================
+-- STOP
+--==================================================
+
+local function cleanup()
+	if not state.running then return end
+
+	state.running = false
+	state.generation += 1
+	state.mode = nil
+
+	restoreAll()
+	applyGlobals()
+	disconnectAll()
+end
+
+local function stopKira()
+	cleanup()
+	gui:Destroy()
+end
+
+env.KiraFPSStop = stopKira
+
+connect(gui.Destroying, cleanup)
+
+--==================================================
+-- START
+--==================================================
+
+updateSwitches()
+
+print("KIRA Extreme FPS - Delta Edition Loaded")
+print("Executor:", executorName, executorVersion, "| Delta:", isDelta)
